@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo 'Usage: pwngcc <exploit.c|exploit.cpp> [program arguments...]' >&2
+    exit 2
+}
+
+if [[ ${1:-} == '--help' || ${1:-} == '-h' ]]; then
+    usage
+fi
+
+if [[ ${1:-} == '--version' ]]; then
+    echo 'pwngcc 0.1.0 (C++17 wrapper)'
+    exit 0
+fi
+
+[[ $# -ge 1 ]] || usage
+
+command -v g++ >/dev/null 2>&1 || {
+    echo '[!] Missing g++. Install: sudo apt install g++' >&2
+    exit 1
+}
+
+command -v realpath >/dev/null 2>&1 || {
+    echo '[!] Missing realpath.' >&2
+    exit 1
+}
+
+src="$(realpath -e -- "$1")"
+
+case "$src" in
+    *.c|*.cc|*.cpp|*.cxx) ;;
+    *)
+        echo '[!] Expected a C/C++ source file.' >&2
+        exit 2
+        ;;
+esac
+
+shift
+
+header_dir="${PWNGCC_INCLUDE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pwngcc}"
+
+if [[ ! -f "$header_dir/pwntools.h" ]]; then
+    if [[ -f /usr/local/include/pwntools.h ]]; then
+        header_dir=/usr/local/include
+    else
+        echo '[!] pwntools.h not found. Re-run installer.' >&2
+        exit 1
+    fi
+fi
+
+out="${src%.*}"
+
+# Always compile in C++17 mode.
+g++ -x c++ \
+    -std=c++17 \
+    -g -O0 \
+    -Wall -Wextra -Wpedantic \
+    -I "$header_dir" \
+    "$src" -o "$out"
+
+# Run relative to source directory.
+cd "$(dirname -- "$src")"
+
+exec "./$(basename -- "$out")" "$@"
