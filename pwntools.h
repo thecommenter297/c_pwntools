@@ -548,7 +548,7 @@ inline tube remote(const std::string &host, int port) {
 
 
 // ---------- GDB support ----------
-// Requires gdb and tmux. gdb.debug() also requires gdbserver.
+// Requires GDB and a supported graphical terminal; gdb.debug() also needs gdbserver.
 // gdb.attach() may be blocked by Linux Yama/ptrace_scope. For early
 // breakpoints and systems with ptrace restrictions, use gdb.debug().
 
@@ -573,13 +573,14 @@ inline bool executable_in_path(const std::string &name) {
 }
 
 inline void require_gdb_environment(bool need_server) {
-    const char *tmux = std::getenv("TMUX");
-    if (!tmux || !*tmux)
-        throw std::runtime_error(
-            "GDB requires a tmux session: run 'tmux' first");
-    for (const char *cmd : {"tmux", "gdb"})
-        if (!executable_in_path(cmd))
-            throw std::runtime_error(std::string("Missing program: ") + cmd);
+    // A separate terminal window is launched by the pwngcc wrapper.
+    // Works in WSL or a graphical Linux desktop; no tmux required.
+    if (!executable_in_path("gdb"))
+        throw std::runtime_error("Missing program: gdb");
+    const char *launcher = std::getenv("PWNGCC_LAUNCHER");
+    if (!((launcher && *launcher && executable_in_path(launcher)) ||
+          executable_in_path("pwngcc")))
+        throw std::runtime_error("GDB requires the installed pwngcc launcher");
     if (need_server && !executable_in_path("gdbserver"))
         throw std::runtime_error("Missing gdbserver: sudo apt install gdbserver");
 }
@@ -615,44 +616,61 @@ inline std::string make_gdb_ready_path() {
     return templ;
 }
 
-// tmux directly executes a multi-argument command (no shell interpolation).
-// GDB signals completion of breakpoint setup through a temporary marker.
+// GDB runs in a separate graphical terminal, launched by pwngcc.
+// The marker is written only after GDB has installed the breakpoints.
 inline void launch_gdb(std::vector<std::string> arguments) {
-    std::string marker = make_gdb_ready_path();
+    const std::string marker = make_gdb_ready_path();
     arguments.push_back("-ex");
     arguments.push_back("shell touch " + marker);
     arguments.push_back("-ex");
     arguments.push_back("continue");
 
+    const char *launcher = std::getenv("PWNGCC_LAUNCHER");
     std::vector<std::string> cmd{
-        "tmux", "split-window", "-h", "-P", "-F", "#{pane_id}", "--"
+        (launcher && *launcher) ? launcher : "pwngcc", "--_gdb-terminal"
     };
     cmd.insert(cmd.end(), arguments.begin(), arguments.end());
 
     pid_t pid = ::fork();
-    if (pid < 0) throw system_error("GDB: fork");
+    if (pid < 0) throw system_error("GDB: launcher fork");
     if (pid == 0) {
         std::vector<char *> args;
-        for (auto &s : cmd) args.push_back(const_cast<char *>(s.c_str()));
+        for (auto &s : cmd)
+            args.push_back(const_cast<char *>(s.c_str()));
         args.push_back(nullptr);
         ::execvp(args[0], args.data());
         _exit(127);
     }
-    int status = 0;
-    pid_t waited;
-    do { waited = ::waitpid(pid, &status, 0); }
-    while (waited < 0 && errno == EINTR);
-    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("GDB: tmux failed to open debugger pane");
 
+    bool reaped = false;
     auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(12);
+                    std::chrono::seconds(30);
     while (::access(marker.c_str(), F_OK) != 0) {
-        if (std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("GDB: timed out waiting for debugger ready");
-        ::usleep(20000);
+        if (!reaped) {
+            int status = 0;
+            pid_t waited = ::waitpid(pid, &status, WNOHANG);
+            if (waited == pid) {
+                reaped = true;
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                    throw std::runtime_error(
+                        "GDB: terminal launcher failed; check its stderr");
+            } else if (waited < 0 && errno != EINTR) {
+                throw system_error("GDB: launcher waitpid");
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::unlink(marker.c_str());
+            throw std::runtime_error(
+                "GDB: terminal did not reach breakpoint setup; "
+                "check PWNGCC_GDB_TERMINAL and the GDB window");
+        }
+        ::usleep(50000);
     }
     ::unlink(marker.c_str());
+    if (!reaped) {
+        int status = 0;
+        (void)::waitpid(pid, &status, WNOHANG);
+    }
 }
 
 inline void append_gdb_script(std::vector<std::string> &args,
