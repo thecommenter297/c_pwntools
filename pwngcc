@@ -1,43 +1,86 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Build and run C++17 exploits, including files with .c extension.
+# Modes: LOCAL, GDB, REMOTE [host port].
+
 usage() {
-    echo 'Usage: pwngcc <exploit.c|exploit.cpp> [program arguments...]' >&2
-    exit 2
+    cat >&2 <<'USAGE'
+Usage:
+  pwngcc exploit.c
+  pwngcc exploit.c LOCAL
+  pwngcc exploit.c GDB
+  pwngcc exploit.c REMOTE
+  pwngcc exploit.c REMOTE host port
+
+Remaining arguments are passed to the executable.
+.c files are compiled as C++17.
+USAGE
 }
 
-if [[ ${1:-} == '--help' || ${1:-} == '-h' ]]; then
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    --version)
+        echo 'pwngcc 0.2.0 (C++17, LOCAL/GDB/REMOTE)'
+        exit 0
+        ;;
+esac
+
+if (( $# < 1 )); then
     usage
+    exit 2
 fi
 
-if [[ ${1:-} == '--version' ]]; then
-    echo 'pwngcc 0.1.0 (C++17 wrapper)'
-    exit 0
-fi
+for cmd in g++ realpath; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "[!] Missing: $cmd" >&2
+        exit 1
+    fi
+done
 
-[[ $# -ge 1 ]] || usage
-
-command -v g++ >/dev/null 2>&1 || {
-    echo '[!] Missing g++. Install: sudo apt install g++' >&2
-    exit 1
-}
-
-command -v realpath >/dev/null 2>&1 || {
-    echo '[!] Missing realpath.' >&2
-    exit 1
-}
-
-src="$(realpath -e -- "$1")"
+src="$(realpath -e -- "$1")" || exit 1
 
 case "$src" in
     *.c|*.cc|*.cpp|*.cxx) ;;
     *)
-        echo '[!] Expected a C/C++ source file.' >&2
+        echo '[!] Expected a C/C++ source file' >&2
         exit 2
         ;;
 esac
 
 shift
+
+mode=LOCAL
+
+case "${1:-}" in
+    LOCAL|GDB|REMOTE)
+        mode="$1"
+        shift
+        ;;
+esac
+
+if [[ "$mode" == REMOTE ]]; then
+    if (( $# == 1 )); then
+        echo '[!] Supply both host and port' >&2
+        exit 2
+    fi
+
+    if (( $# >= 2 )); then
+        if [[ ! "$2" =~ ^[0-9]+$ ]] ||
+           (( 10#$2 < 1 || 10#$2 > 65535 )); then
+            echo '[!] Invalid remote port' >&2
+            exit 2
+        fi
+
+        export PWNGCC_HOST="$1"
+        export PWNGCC_PORT="$2"
+        shift 2
+    else
+        unset PWNGCC_HOST PWNGCC_PORT
+    fi
+fi
+
+export PWNGCC_MODE="$mode"
 
 header_dir="${PWNGCC_INCLUDE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pwngcc}"
 
@@ -45,14 +88,14 @@ if [[ ! -f "$header_dir/pwntools.h" ]]; then
     if [[ -f /usr/local/include/pwntools.h ]]; then
         header_dir=/usr/local/include
     else
-        echo '[!] pwntools.h not found. Re-run installer.' >&2
+        echo '[!] pwntools.h not found' >&2
         exit 1
     fi
 fi
 
 out="${src%.*}"
+workdir="$(dirname -- "$src")"
 
-# Always compile in C++17 mode.
 g++ -x c++ \
     -std=c++17 \
     -g -O0 \
@@ -60,7 +103,25 @@ g++ -x c++ \
     -I "$header_dir" \
     "$src" -o "$out"
 
-# Run relative to source directory.
-cd "$(dirname -- "$src")"
+cd -- "$workdir"
+
+# Automatically open tmux for GDB if needed.
+if [[ "$mode" == GDB && -z "${TMUX:-}" ]]; then
+    if ! command -v tmux >/dev/null 2>&1; then
+        echo '[!] tmux is required for GDB' >&2
+        exit 1
+    fi
+
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        echo '[!] GDB needs an interactive terminal' >&2
+        exit 1
+    fi
+
+    # Pass GDB mode explicitly into the new tmux session.
+    exec tmux new-session \
+        -s "pwngcc-gdb-$$" \
+        -c "$workdir" \
+        -- env PWNGCC_MODE=GDB "$out" "$@"
+fi
 
 exec "./$(basename -- "$out")" "$@"
