@@ -1,35 +1,101 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and run C++17 exploits, including files with .c extension.
-# Modes: LOCAL, GDB, REMOTE [host port].
-
 usage() {
     cat >&2 <<'USAGE'
 Usage:
-  pwngcc exploit.c
-  pwngcc exploit.c LOCAL
+  pwngcc exploit.c [LOCAL]
   pwngcc exploit.c GDB
-  pwngcc exploit.c REMOTE
-  pwngcc exploit.c REMOTE host port
+  pwngcc exploit.c REMOTE [host port]
 
-Remaining arguments are passed to the executable.
-.c files are compiled as C++17.
+Builds .c or .cpp as C++17, then runs it.
+GDB opens in a separate terminal window, without tmux.
+Optional PWNGCC_GDB_TERMINAL: auto, windows-terminal, gnome-terminal,
+konsole, xfce4-terminal, xterm, kitty, alacritty, wezterm, foot.
 USAGE
 }
 
+# Private: called by pwntools.h with GDB argv intact.
+gdb_terminal_launch() {
+    if (( $# < 1 )); then
+        echo '[!] Missing GDB command' >&2
+        return 2
+    fi
+
+    local runner terminal name rc=0
+    runner="$(mktemp "${TMPDIR:-/tmp}/pwngcc-gdb.XXXXXXXX.sh")"
+    chmod 700 "$runner"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'cd -- %q\n' "$PWD"
+        printf 'rm -f -- %q\n' "$runner"
+        printf 'exec'
+        printf ' %q' "$@"
+        printf '\n'
+    } > "$runner"
+
+    terminal="${PWNGCC_GDB_TERMINAL:-auto}"
+
+    if [[ "$terminal" == auto ]]; then
+        if [[ -n "${WSL_DISTRO_NAME:-}" ]] && command -v cmd.exe >/dev/null 2>&1; then
+            terminal=windows-terminal
+        elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+            for name in gnome-terminal konsole xfce4-terminal kitty alacritty wezterm foot xterm; do
+                if command -v "$name" >/dev/null 2>&1; then
+                    terminal="$name"
+                    break
+                fi
+            done
+        fi
+    fi
+
+    case "$terminal" in
+        windows-terminal)
+            if [[ -z "${WSL_DISTRO_NAME:-}" ]] || ! command -v cmd.exe >/dev/null 2>&1; then
+                echo '[!] Windows Terminal requires WSL with cmd.exe interop' >&2
+                rc=1
+            else
+                # cmd.exe cannot start from a WSL UNC working directory.
+                # The runner restores the original Linux directory itself.
+                (
+                    cd /mnt/c/Windows 2>/dev/null || :
+                    cmd.exe /c wt.exe -w new nt --title pwngcc-GDB \
+                        wsl.exe -d "$WSL_DISTRO_NAME" -- bash "$runner"
+                ) || rc=$?
+            fi
+            ;;
+        gnome-terminal) gnome-terminal -- bash "$runner" || rc=$? ;;
+        konsole) konsole --hold -e bash "$runner" || rc=$? ;;
+        xfce4-terminal) xfce4-terminal --disable-server --hold -x bash "$runner" || rc=$? ;;
+        xterm) xterm -hold -e bash "$runner" || rc=$? ;;
+        kitty) kitty --hold bash "$runner" || rc=$? ;;
+        alacritty) alacritty --hold -e bash "$runner" || rc=$? ;;
+        wezterm) wezterm start --always-new-process -- bash "$runner" || rc=$? ;;
+        foot) foot --hold bash "$runner" || rc=$? ;;
+        *)
+            echo '[!] No graphical terminal found. Set PWNGCC_GDB_TERMINAL.' >&2
+            rc=1
+            ;;
+    esac
+
+    if (( rc != 0 )); then
+        rm -f -- "$runner"
+        return "$rc"
+    fi
+}
+
+if [[ "${1:-}" == --_gdb-terminal ]]; then
+    shift
+    gdb_terminal_launch "$@"
+    exit $?
+fi
+
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
-    --version)
-        echo 'pwngcc 0.2.0 (C++17, LOCAL/GDB/REMOTE)'
-        exit 0
-        ;;
+    --version) printf 'pwngcc 0.3.0 (C++17, independent GDB terminal)\n'; exit 0 ;;
 esac
 
-if (( $# < 1 )); then
-    usage
-    exit 2
-fi
+if (( $# < 1 )); then usage; exit 2; fi
 
 for cmd in g++ realpath; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -39,56 +105,42 @@ for cmd in g++ realpath; do
 done
 
 src="$(realpath -e -- "$1")" || exit 1
-
 case "$src" in
     *.c|*.cc|*.cpp|*.cxx) ;;
-    *)
-        echo '[!] Expected a C/C++ source file' >&2
-        exit 2
-        ;;
+    *) echo '[!] Expected an existing C/C++ source file' >&2; exit 2 ;;
 esac
-
 shift
 
 mode=LOCAL
-
 case "${1:-}" in
-    LOCAL|GDB|REMOTE)
-        mode="$1"
-        shift
-        ;;
+    LOCAL|GDB|REMOTE) mode="$1"; shift ;;
 esac
 
 if [[ "$mode" == REMOTE ]]; then
     if (( $# == 1 )); then
-        echo '[!] Supply both host and port' >&2
+        echo '[!] REMOTE needs either no override or both host and port' >&2
         exit 2
     fi
-
     if (( $# >= 2 )); then
-        if [[ ! "$2" =~ ^[0-9]+$ ]] ||
-           (( 10#$2 < 1 || 10#$2 > 65535 )); then
-            echo '[!] Invalid remote port' >&2
+        if [[ ! "$2" =~ ^[0-9]+$ ]] || (( 10#$2 < 1 || 10#$2 > 65535 )); then
+            echo '[!] REMOTE port must be 1..65535' >&2
             exit 2
         fi
-
-        export PWNGCC_HOST="$1"
-        export PWNGCC_PORT="$2"
+        export PWNGCC_HOST="$1" PWNGCC_PORT="$2"
         shift 2
     else
         unset PWNGCC_HOST PWNGCC_PORT
     fi
 fi
-
 export PWNGCC_MODE="$mode"
+export PWNGCC_LAUNCHER="$(realpath -e -- "${BASH_SOURCE[0]}")"
 
 header_dir="${PWNGCC_INCLUDE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pwngcc}"
-
 if [[ ! -f "$header_dir/pwntools.h" ]]; then
     if [[ -f /usr/local/include/pwntools.h ]]; then
         header_dir=/usr/local/include
     else
-        echo '[!] pwntools.h not found' >&2
+        echo '[!] pwntools.h not found; re-run installer' >&2
         exit 1
     fi
 fi
@@ -96,32 +148,8 @@ fi
 out="${src%.*}"
 workdir="$(dirname -- "$src")"
 
-g++ -x c++ \
-    -std=c++17 \
-    -g -O0 \
-    -Wall -Wextra -Wpedantic \
-    -I "$header_dir" \
-    "$src" -o "$out"
+g++ -x c++ -std=c++17 -g -O0 -Wall -Wextra -Wpedantic \
+    -I "$header_dir" "$src" -o "$out"
 
 cd -- "$workdir"
-
-# Automatically open tmux for GDB if needed.
-if [[ "$mode" == GDB && -z "${TMUX:-}" ]]; then
-    if ! command -v tmux >/dev/null 2>&1; then
-        echo '[!] tmux is required for GDB' >&2
-        exit 1
-    fi
-
-    if [[ ! -t 0 || ! -t 1 ]]; then
-        echo '[!] GDB needs an interactive terminal' >&2
-        exit 1
-    fi
-
-    # Pass GDB mode explicitly into the new tmux session.
-    exec tmux new-session \
-        -s "pwngcc-gdb-$$" \
-        -c "$workdir" \
-        -- env PWNGCC_MODE=GDB "$out" "$@"
-fi
-
 exec "./$(basename -- "$out")" "$@"
