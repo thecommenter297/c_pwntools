@@ -28,3 +28,12 @@ int main(void) {
     return 0;
 }
 ```
+
+```shell
+# Compile and run exploit 
+pwngcc exploit.c
+# With GDB
+pwngcc exploit.c GDB
+# Remote
+pwngcc exploit.c REMOTE 
+```
